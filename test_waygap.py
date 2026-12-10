@@ -4766,7 +4766,7 @@ def test_progress_warnings_redraw_bar_and_restore_logging(
     file_handler.close()
 
 
-@pytest.mark.parametrize("stop", ["failure", "interrupt"])
+@pytest.mark.parametrize("stop", ["failure", "truncated_json", "interrupt"])
 def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop):
     server = _ResumeKeyCdx(_one_capture_rows(5))
     server_key = server.key_for(2)
@@ -4781,6 +4781,8 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
         sent.append(key)
         if stop == "failure":
             raise requests.exceptions.ConnectionError("down")
+        if stop == "truncated_json":
+            return _truncated_json_response()
         raise KeyboardInterrupt
 
     session = MagicMock()
@@ -4807,7 +4809,7 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
     )
 
     with caplog.at_level(logging.INFO, logger="waygap"):
-        assert main() == (1 if stop == "failure" else 130)
+        assert main() == (130 if stop == "interrupt" else 1)
 
     assert sent
     assert "Unexpected error" not in caplog.text
@@ -4829,6 +4831,21 @@ def _empty_200_response():
     return m
 
 
+def _truncated_json_response():
+    """A 200 JSON response whose body was cut off partway."""
+    text = '[["original"],["http://a.example/"'
+    m = MagicMock()
+    m.status_code = 200
+    m.headers = {"Content-Type": "application/json"}
+    m.content = text.encode("utf-8")
+    m.text = text
+    m.json.side_effect = requests.exceptions.JSONDecodeError(
+        "Expecting ',' delimiter", text, 34
+    )
+    m.raise_for_status.return_value = None
+    return m
+
+
 _TEMPORARY_FAILURES = {
     "500": lambda: _status_response(500),
     "502": lambda: _status_response(502),
@@ -4839,6 +4856,7 @@ _TEMPORARY_FAILURES = {
     "dropped": lambda: requests.exceptions.ChunkedEncodingError("Connection broken"),
     "empty_200": _empty_200_response,
     "html_200": _html_response,
+    "truncated_json_200": _truncated_json_response,
 }
 
 
@@ -4890,8 +4908,16 @@ def test_temporary_failure_retried_5_times(monkeypatch, caplog, failure, failure
             "resumeKey",
             lambda: requests.exceptions.ChunkedEncodingError("Connection broken"),
         ),
+        ("page", _truncated_json_response),
+        ("resumeKey", _truncated_json_response),
     ],
-    ids=["showNumPages_503", "page_504", "resumeKey_dropped"],
+    ids=[
+        "showNumPages_503",
+        "page_504",
+        "resumeKey_dropped",
+        "page_truncated_json",
+        "resumeKey_truncated_json",
+    ],
 )
 def test_fetch_completes_after_5_failures(tmp_path, monkeypatch, failing, failure):
     archived = "http://example.com/a"

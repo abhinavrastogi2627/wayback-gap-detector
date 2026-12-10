@@ -787,6 +787,10 @@ def _json_body_problem(response: requests.Response) -> str | None:
         or "application/json" not in response.headers.get("Content-Type", "")
     ):
         return "Non-JSON or empty response"
+    try:
+        response.json()
+    except ValueError:
+        return "Invalid JSON response"
     return None
 
 
