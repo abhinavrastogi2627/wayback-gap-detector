@@ -104,11 +104,15 @@ CDX_REQUEST_INTERVAL = 2.5
 CDX_429_PAUSES = (60.0, 120.0, 240.0)
 # Server errors retried with the waits of CDX_OUTAGE_WAITS.
 CDX_5XX_STATUSES = (500, 502, 503, 504)
-# Seconds a worker waits after the 1st and 2nd connection error, timeout or
-# server error in CDX_5XX_STATUSES (a 3rd fails the request). A struggling
-# server or a dropped network needs longer to recover than the 1 s and 2 s
-# that other errors wait.
-CDX_OUTAGE_WAITS = (10.0, 20.0)
+# Seconds a worker waits before each resend after a temporary failure: a
+# connection error, timeout, dropped response, server error in
+# CDX_5XX_STATUSES or 200 without a usable body. A struggling server or a
+# dropped network needs longer to recover than other errors. Each wait stays
+# within the longest Retry-After this tool accepts (CDX_429_PAUSES[-1]).
+CDX_OUTAGE_WAITS = (10.0, 20.0, 40.0, 80.0, 160.0)
+# Seconds a worker waits before each resend after any other error, such as
+# HTTP 404 or 501.
+CDX_OTHER_WAITS = (1.0, 2.0)
 # Page fetch workers. The request rate is set by CDX_REQUEST_INTERVAL, so
 # workers only hide response latency; 2 keep the interval filled.
 DEFAULT_WORKERS = 2
@@ -713,6 +717,23 @@ def _server_error_response(error: Exception) -> requests.Response | None:
     return response
 
 
+def _retry_waits(error: requests.exceptions.RequestException) -> tuple[float, ...]:
+    temporary = (
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+        requests.exceptions.ChunkedEncodingError,
+    )
+    if isinstance(error, temporary) or _server_error_response(error) is not None:
+        return CDX_OUTAGE_WAITS
+    return CDX_OTHER_WAITS
+
+
+def _attempt_text(attempt: int, waits: tuple[float, ...]) -> str:
+    # Attempts are counted across kinds of failure, so `attempt` may already
+    # be past the limit that `waits` sets.
+    return f"attempt {attempt + 1}/{max(attempt, len(waits)) + 1}"
+
+
 def _wait_after_5xx(
     response: requests.Response,
     attempt: int,
@@ -753,7 +774,9 @@ def _wait_after_5xx(
         )
         _CDX_LIMITER.pause(retry_after)
     if not last:
-        _pause(CDX_OUTAGE_WAITS[attempt], stop)
+        wait = CDX_OUTAGE_WAITS[attempt]
+        logger.info(f"Retrying in {max(wait, retry_after or 0.0):g} s")
+        _pause(wait, stop)
 
 
 def _json_body_problem(response: requests.Response) -> str | None:
@@ -805,13 +828,14 @@ def _get_with_retries(
 ) -> requests.Response:
     """GET with retries for transport errors, HTTP errors and unusable 200 bodies.
 
-    Makes at most 3 attempts; within one, _cdx_get() may resend after HTTP
-    429. HTTP 500/502/503/504 wait as in
-    _wait_after_5xx(), connection errors and timeouts wait CDX_OUTAGE_WAITS,
-    and other errors wait 1 s and 2 s. HTTP 429 is handled by
-    _cdx_get(). Once `stop` is set, raises
-    _FetchCancelled instead of sending, retrying or logging. A request
-    already in progress is not interrupted.
+    Temporary failures (see CDX_OUTAGE_WAITS) are resent after each wait in
+    CDX_OUTAGE_WAITS, HTTP 500/502/503/504 as in _wait_after_5xx(); other
+    errors after each wait in CDX_OTHER_WAITS. Attempts are counted across
+    kinds of failure: another error is not resent once there have been more
+    attempts than CDX_OTHER_WAITS has waits. Within one attempt, _cdx_get()
+    may resend after HTTP 429. Once `stop` is set, raises _FetchCancelled
+    instead of sending, retrying or logging. A request already in progress
+    is not interrupted.
 
     `return_400` returns an HTTP 400 response at once instead of retrying.
     `body_problem` judges a 200 body (by default it must be JSON). `label`
@@ -820,7 +844,7 @@ def _get_with_retries(
     `pause_after_last`.
     """
     last_error: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(len(CDX_OUTAGE_WAITS) + 1):
         try:
             response = _cdx_get(session, api_url, params, headers, timeout, stop)
             # Judged on this attempt's response, before raise_for_status().
@@ -835,15 +859,14 @@ def _get_with_retries(
                 f"Content-Type={response.headers.get('Content-Type', '')}, "
                 f"content-length={len(response.content)}"
             )
+            tries = _attempt_text(attempt, CDX_OUTAGE_WAITS)
             if label is None:
-                logger.warning(f"{problem} (attempt {attempt + 1}/3): {detail}")
+                logger.warning(f"{problem} ({tries}): {detail}")
             else:
-                logger.warning(
-                    f"{label} request error (attempt {attempt + 1}/3): "
-                    f"{problem}: {detail}"
-                )
-            if attempt < 2:
-                _pause(2**attempt, stop)
+                logger.warning(f"{label} request error ({tries}): {problem}: {detail}")
+            if attempt < len(CDX_OUTAGE_WAITS):
+                logger.info(f"Retrying in {CDX_OUTAGE_WAITS[attempt]:g} s")
+                _pause(CDX_OUTAGE_WAITS[attempt], stop)
                 continue
             if label is None:
                 raise CDXAPIError(f"{problem} (max retries reached)")
@@ -856,21 +879,19 @@ def _get_with_retries(
             if stop is not None and stop.is_set():
                 raise _FetchCancelled from e
             last_error = e
+            waits = _retry_waits(e)
             prefix = "Request error" if label is None else f"{label} request error"
-            logger.warning(f"{prefix} (attempt {attempt + 1}/3): {e}")
+            logger.warning(f"{prefix} ({_attempt_text(attempt, waits)}): {e}")
             server_error = _server_error_response(e)
             if server_error is not None:
                 _wait_after_5xx(
                     server_error, attempt, stop, pause_after_last=pause_after_last_5xx
                 )
-                continue
-            if attempt < 2:
-                outage = isinstance(
-                    e,
-                    (requests.exceptions.ConnectionError, requests.exceptions.Timeout),
-                )
-                _pause(CDX_OUTAGE_WAITS[attempt] if outage else 2**attempt, stop)
-                continue
+            elif attempt < len(waits):
+                logger.info(f"Retrying in {waits[attempt]:g} s")
+                _pause(waits[attempt], stop)
+            if attempt >= len(waits):
+                break
     if label is None:
         message = f"CDX API fetch error (max retries reached): {last_error}"
     else:

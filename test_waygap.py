@@ -1055,34 +1055,6 @@ class TestCdx5xxRetry(unittest.TestCase):
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
-    def test_persistent_5xx_waits_10_20_s(self, mock_session_cls, mock_sleep):
-        for status in (500, 502, 503, 504):
-            with self.subTest(status=status):
-                mock_sleep.reset_mock()
-                mock_session = mock_session_cls.return_value
-                mock_session.get.reset_mock()
-                mock_session.get.side_effect = [_status_response(status)] * 3 + [
-                    _json_response([["original"]])
-                ]
-
-                with (
-                    patch("waygap._CDX_LIMITER") as mock_limiter,
-                    self.assertLogs("waygap", level="WARNING") as logs,
-                    self.assertRaises(CDXAPIError),
-                ):
-                    _get_with_retries(mock_session, self.URL, {}, {})
-
-                self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
-                self.assertEqual(mock_session.get.call_count, 3)
-                self.assertEqual(mock_limiter.wait.call_count, 3)
-                mock_limiter.pause.assert_not_called()
-                request_errors = [
-                    line for line in logs.output if "Request error (attempt" in line
-                ]
-                self.assertEqual(len(request_errors), 3)
-
-    @patch("waygap.time.sleep")
-    @patch("requests.Session")
     def test_501_keeps_1_2_s_waits(self, mock_session_cls, mock_sleep):
         mock_session = mock_session_cls.return_value
         mock_session.get.side_effect = [_status_response(501)] * 3
@@ -1215,10 +1187,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "241"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "241"})
         ]
 
         with (
@@ -1228,7 +1198,7 @@ class TestCdx5xxRetry(unittest.TestCase):
             _get_with_retries(mock_session, self.URL, {}, {})
 
         self.assertIn("241", str(cm.exception))
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
         mock_limiter.pause.assert_not_called()
 
     @patch("waygap.time.sleep")
@@ -1250,7 +1220,7 @@ class TestCdx5xxRetry(unittest.TestCase):
         self.assertEqual(self._sleeps(mock_sleep), [10.0])
         self.assertTrue(
             any(
-                "showNumPages request error (attempt 1/3)" in line
+                "showNumPages request error (attempt 1/6)" in line
                 for line in logs.output
             )
         )
@@ -1259,7 +1229,7 @@ class TestCdx5xxRetry(unittest.TestCase):
     @patch("requests.Session")
     def test_get_num_pages_persistent_5xx_raises(self, mock_session_cls, mock_sleep):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [_status_response(503)] * 3 + [_json_response(5)]
+        mock_session.get.side_effect = [_status_response(503)] * 6 + [_json_response(5)]
 
         with patch("waygap._CDX_LIMITER"), self.assertRaises(CDXAPIError) as cm:
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
@@ -1267,8 +1237,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self.assertIn(
             "showNumPages request failed (max retries reached)", str(cm.exception)
         )
-        self.assertEqual(mock_session.get.call_count, 3)
-        self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
+        self.assertEqual(mock_session.get.call_count, 6)
+        self.assertEqual(self._sleeps(mock_sleep), [10, 20, 40, 80, 160])
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
@@ -1324,17 +1294,15 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "241"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "241"})
         ]
 
         with patch("waygap._CDX_LIMITER"), self.assertRaises(CDXAPIError) as cm:
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
 
         self.assertIn("241", str(cm.exception))
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
@@ -1342,10 +1310,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "120"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "120"})
         ]
 
         with (
@@ -1355,9 +1321,9 @@ class TestCdx5xxRetry(unittest.TestCase):
         ):
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
 
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
         mock_limiter.pause.assert_not_called()
-        self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
+        self.assertEqual(self._sleeps(mock_sleep), [10, 20, 40, 80, 160])
         self.assertFalse(
             any("pausing all CDX requests" in line for line in logs.output)
         )
@@ -1368,10 +1334,8 @@ class TestCdx5xxRetry(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         mock_session = mock_session_cls.return_value
-        mock_session.get.side_effect = [
-            _status_response(503),
-            _status_response(503),
-            _status_response(503, {"Retry-After": "120"}),
+        mock_session.get.side_effect = [_status_response(503) for _ in range(5)] + [
+            _status_response(503, {"Retry-After": "120"})
         ]
 
         with (
@@ -1380,9 +1344,9 @@ class TestCdx5xxRetry(unittest.TestCase):
         ):
             _get_with_retries(mock_session, self.URL, {}, {})
 
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, 6)
         self.assertEqual(self._pauses(mock_limiter), [120.0])
-        self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
+        self.assertEqual(self._sleeps(mock_sleep), [10, 20, 40, 80, 160])
 
     @patch("waygap.time.sleep")
     @patch("requests.Session")
@@ -1412,10 +1376,6 @@ class TestTransportErrorRetry(unittest.TestCase):
 
     URL = "https://example.invalid/"
 
-    @staticmethod
-    def _sleeps(mock_sleep) -> list:
-        return [c.args[0] for c in mock_sleep.call_args_list]
-
     def test_session_sends_once_on_transport_error(self):
         session = waygap.make_session()
         # A proxy from the environment would change how the request is sent.
@@ -1439,32 +1399,6 @@ class TestTransportErrorRetry(unittest.TestCase):
                     session.get(self.URL, timeout=1)
 
                 self.assertEqual(mock_send.call_count, 1)
-
-    @patch("waygap.time.sleep")
-    @patch("requests.Session")
-    def test_transport_error_retried_3_times(self, mock_session_cls, mock_sleep):
-        for error in (
-            requests.exceptions.ConnectionError("reset"),
-            requests.exceptions.ReadTimeout("timed out"),
-        ):
-            with self.subTest(error=type(error).__name__):
-                mock_sleep.reset_mock()
-                mock_session = mock_session_cls.return_value
-                mock_session.get.reset_mock()
-                mock_session.get.side_effect = [error] * 3 + [
-                    _json_response([["original"]])
-                ]
-
-                with (
-                    patch("waygap._CDX_LIMITER") as mock_limiter,
-                    self.assertRaises(CDXAPIError),
-                ):
-                    _get_with_retries(mock_session, self.URL, {}, {})
-
-                self.assertEqual(self._sleeps(mock_sleep), [10.0, 20.0])
-                self.assertEqual(mock_session.get.call_count, 3)
-                self.assertEqual(mock_limiter.wait.call_count, 3)
-                mock_limiter.pause.assert_not_called()
 
 
 def _html_response():
@@ -1499,10 +1433,11 @@ class TestShowNumPagesErrors(unittest.TestCase):
         ):
             get_num_pages(TARGET, None, CDX_COLLAPSE, mock_session, {})
 
+        attempts = len(waits) + 1
         self.assertIn(
             "showNumPages request failed (max retries reached)", str(cm.exception)
         )
-        self.assertEqual(mock_session.get.call_count, 3)
+        self.assertEqual(mock_session.get.call_count, attempts)
         self.assertEqual(self._sleeps(mock_sleep), list(waits))
         warnings = [
             r.getMessage()
@@ -1511,7 +1446,10 @@ class TestShowNumPagesErrors(unittest.TestCase):
         ]
         self.assertEqual(
             [w.split(")")[0] for w in warnings],
-            [f"showNumPages request error (attempt {n}/3" for n in (1, 2, 3)],
+            [
+                f"showNumPages request error (attempt {n}/{attempts}"
+                for n in range(1, attempts + 1)
+            ],
         )
         return warnings
 
@@ -1530,10 +1468,10 @@ class TestShowNumPagesErrors(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         self._assert_retried_then_raised(
-            [requests.exceptions.ConnectionError("reset")] * 3 + [_json_response(5)],
+            [requests.exceptions.ConnectionError("reset")] * 6 + [_json_response(5)],
             mock_session_cls,
             mock_sleep,
-            waits=(10.0, 20.0),
+            waits=(10, 20, 40, 80, 160),
         )
 
     @patch("waygap.time.sleep")
@@ -1572,14 +1510,15 @@ class TestShowNumPagesErrors(unittest.TestCase):
         self, mock_session_cls, mock_sleep
     ):
         warnings = self._assert_retried_then_raised(
-            [_html_response() for _ in range(3)] + [_json_response(5)],
+            [_html_response() for _ in range(6)] + [_json_response(5)],
             mock_session_cls,
             mock_sleep,
+            waits=(10, 20, 40, 80, 160),
         )
 
         self.assertEqual(
             warnings[0],
-            "showNumPages request error (attempt 1/3): non-numeric response: "
+            "showNumPages request error (attempt 1/6): non-numeric response: "
             "status=200, Content-Type=text/html, content-length=6",
         )
 
@@ -4877,3 +4816,171 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
         meta = read_meta(conn)
     assert meta.get("resume_key") == server_key
     assert meta["completed"] == "0"
+
+
+def _empty_200_response():
+    """A 200 JSON response with an empty body."""
+    m = MagicMock()
+    m.status_code = 200
+    m.headers = {"Content-Type": "application/json"}
+    m.content = b""
+    m.text = ""
+    m.raise_for_status.return_value = None
+    return m
+
+
+_TEMPORARY_FAILURES = {
+    "500": lambda: _status_response(500),
+    "502": lambda: _status_response(502),
+    "503": lambda: _status_response(503),
+    "504": lambda: _status_response(504),
+    "connection_error": lambda: requests.exceptions.ConnectionError("refused"),
+    "timeout": lambda: requests.exceptions.ReadTimeout("timed out"),
+    "dropped": lambda: requests.exceptions.ChunkedEncodingError("Connection broken"),
+    "empty_200": _empty_200_response,
+    "html_200": _html_response,
+}
+
+
+@pytest.mark.parametrize("failure", list(_TEMPORARY_FAILURES))
+@pytest.mark.parametrize("failures", [5, 6], ids=["5_failures", "6_failures"])
+def test_temporary_failure_retried_5_times(monkeypatch, caplog, failure, failures):
+    ok = _json_response([["original"]])
+    session = MagicMock()
+    session.get.side_effect = [
+        _TEMPORARY_FAILURES[failure]() for _ in range(failures)
+    ] + [ok]
+    sleep = MagicMock()
+    limiter = MagicMock()
+    monkeypatch.setattr("waygap.time.sleep", sleep)
+    monkeypatch.setattr(waygap, "_CDX_LIMITER", limiter)
+
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        if failures == 5:
+            assert _get_with_retries(session, "https://example.invalid/", {}, {}) is ok
+        else:
+            with pytest.raises(CDXAPIError, match=re.escape("(max retries reached)")):
+                _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    assert session.get.call_count == 6
+    assert [c.args[0] for c in sleep.call_args_list] == [10, 20, 40, 80, 160]
+    limiter.pause.assert_not_called()
+    events = []
+    for record in caplog.records:
+        message = record.getMessage()
+        events += [
+            f"attempt {n}" for n in re.findall(r"\(attempt (\d+/\d+)\)", message)
+        ]
+        if message.startswith("Retrying in"):
+            events.append(f"{record.levelname}: {message}")
+    expected = []
+    for n, wait in zip(range(1, 6), (10, 20, 40, 80, 160), strict=True):
+        expected += [f"attempt {n}/6", f"INFO: Retrying in {wait} s"]
+    if failures == 6:
+        expected.append("attempt 6/6")
+    assert events == expected
+
+
+@pytest.mark.parametrize(
+    ("failing", "failure"),
+    [
+        ("showNumPages", lambda: _status_response(503)),
+        ("page", lambda: _status_response(504)),
+        (
+            "resumeKey",
+            lambda: requests.exceptions.ChunkedEncodingError("Connection broken"),
+        ),
+    ],
+    ids=["showNumPages_503", "page_504", "resumeKey_dropped"],
+)
+def test_fetch_completes_after_5_failures(tmp_path, monkeypatch, failing, failure):
+    archived = "http://example.com/a"
+    missing = "http://example.com/b"
+    sent = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if "showNumPages" in params:
+            kind = "showNumPages"
+        elif "page" in params:
+            kind = "page"
+        else:
+            kind = "resumeKey"
+        sent.append(kind)
+        if kind == failing and sent.count(kind) <= 5:
+            outcome = failure()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        if kind == "showNumPages":
+            if failing == "resumeKey":
+                return _no_pagination_response()
+            return _json_response(1)
+        return _json_response([["original"], [archived]])
+
+    session = MagicMock()
+    session.get.side_effect = get
+    monkeypatch.setattr("requests.Session", MagicMock(return_value=session))
+    monkeypatch.setattr(waygap, "_pause", MagicMock())
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text(f"{archived}\n{missing}\n", encoding="utf-8")
+    output = tmp_path / "not_archived.txt"
+    cache = tmp_path / "cache.db"
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "waygap.py",
+            TARGET,
+            "--input",
+            str(input_file),
+            "--output",
+            str(output),
+            "--cache",
+            str(cache),
+        ],
+    )
+
+    assert main() == 0
+
+    assert sent.count(failing) == 6
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        assert read_meta(conn)["completed"] == "1"
+    assert output.read_text(encoding="utf-8").splitlines() == [missing]
+
+
+@pytest.mark.parametrize("status", [403, 404, 501])
+@pytest.mark.parametrize(
+    ("outages", "sends", "sleeps", "attempts"),
+    [
+        (0, 3, [1, 2], ["1/3", "2/3", "3/3"]),
+        (1, 3, [10, 2], ["2/3", "3/3"]),
+        (3, 4, [10, 20, 40], ["4/4"]),
+    ],
+    ids=["no_503", "one_503", "three_503"],
+)
+def test_other_errors_keep_2_retries(
+    monkeypatch, caplog, status, outages, sends, sleeps, attempts
+):
+    session = MagicMock()
+    session.get.side_effect = (
+        [_status_response(503) for _ in range(outages)]
+        + [_status_response(status) for _ in range(3)]
+        + [_json_response([["original"]])]
+    )
+    sleep = MagicMock()
+    monkeypatch.setattr("waygap.time.sleep", sleep)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="waygap"),
+        pytest.raises(CDXAPIError, match=re.escape("(max retries reached)")),
+    ):
+        _get_with_retries(session, "https://example.invalid/", {}, {})
+
+    assert session.get.call_count == sends
+    assert [c.args[0] for c in sleep.call_args_list] == sleeps
+    assert [
+        n
+        for record in caplog.records
+        if f"{status} Client Error" in record.getMessage()
+        for n in re.findall(r"\(attempt (\d+/\d+)\)", record.getMessage())
+    ] == attempts
