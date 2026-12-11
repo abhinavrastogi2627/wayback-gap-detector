@@ -2061,10 +2061,10 @@ class TestResumeKeyCache(unittest.TestCase):
         ):
             self.assertEqual(main(), 1)
 
-        _insert.assert_called_once()
-        self.assertEqual(
-            _insert.call_args.args[1], [normalize_key("http://a.example/")]
-        )
+        # Once at the end of the response and once more when the run stops.
+        self.assertEqual(_insert.call_count, 2)
+        for call in _insert.call_args_list:
+            self.assertEqual(call.args[1], [normalize_key("http://a.example/")])
         messages = [r.getMessage() for r in logs.records]
         self.assertTrue(
             any(f"{self.cache}: disk full" in message for message in messages)
@@ -4818,6 +4818,298 @@ def test_checkpoint_keeps_server_resume_key(tmp_path, monkeypatch, caplog, stop)
         meta = read_meta(conn)
     assert meta.get("resume_key") == server_key
     assert meta["completed"] == "0"
+
+
+_P = [f"http://example.com/p{i}" for i in range(1, 6)]
+_P12_THEN_KEY1 = [["original"], [_P[0]], [_P[1]], [], ["KEY1"]]
+_P34_THEN_KEY1 = [["original"], [_P[2]], [_P[3]], [], ["KEY1"]]
+_P34_LAST = [["original"], [_P[2]], [_P[3]]]
+
+
+def _resumekey_route(responses):
+    """Session.get for a resumeKey fetch: showNumPages gets HTTP 400, and a
+    request with resumeKey K gets responses[K] (a payload or a response factory).
+    """
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if "showNumPages" in params:
+            return _no_pagination_response()
+        response = responses[params.get("resumeKey")]
+        return response() if callable(response) else _json_response(response)
+
+    return get
+
+
+def _run_resumekey_cli(tmp_path, monkeypatch, get, *options, cache=None):
+    session = MagicMock()
+    session.get.side_effect = get
+    monkeypatch.setattr("requests.Session", MagicMock(return_value=session))
+    input_file = tmp_path / "urls.txt"
+    input_file.write_text(_P[0] + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "waygap.py",
+            TARGET,
+            "--input",
+            str(input_file),
+            "--output",
+            str(tmp_path / "not_archived.txt"),
+            "--cache",
+            str(cache or tmp_path / "cache.db"),
+            "--limit",
+            "2",
+            *options,
+        ],
+    )
+    return main()
+
+
+def _cache_state(cache):
+    with contextlib.closing(sqlite3.connect(cache)) as conn:
+        keys = {r[0] for r in conn.execute("SELECT key FROM archived;")}
+        return keys, read_meta(conn)
+
+
+def _make_resumekey_cache(cache, resume_key, urls):
+    """A cache left by an earlier resumeKey fetch that stopped at `resume_key`."""
+    conn = open_db(str(cache))
+    try:
+        write_meta(
+            conn,
+            {
+                **expected_meta(TARGET, {}, None),
+                "completed": "0",
+                "mode": "resumekey",
+                "resumekey_v": RESUMEKEY_FETCH_VERSION,
+                "resume_key": resume_key,
+            },
+        )
+        insert_urls(conn, [normalize_key(u) for u in urls])
+    finally:
+        conn.close()
+
+
+class _Killed(BaseException):
+    """Ends a run without its error handling, as a killed process would."""
+
+
+def test_resumekey_kill_keeps_boundary_key_and_resumes(tmp_path, monkeypatch, caplog):
+    server = _ResumeKeyCdx(_one_capture_rows(4))
+    key1 = server.key_for(2)
+    cache = tmp_path / "cache.db"
+    killed = tmp_path / "killed.db"
+    states = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if params.get("resumeKey") is not None and not states:
+            # The second request: read the cache from another connection and
+            # keep the file as it is, then stop.
+            states.append(_cache_state(cache))
+            shutil.copyfile(cache, killed)
+            raise _Killed
+        return server.get(url, params)
+
+    with pytest.raises(_Killed):
+        _run_resumekey_cli(tmp_path, monkeypatch, get)
+    keys, meta = states[0]
+    assert meta.get("resume_key") == key1
+    assert keys == {normalize_key(u) for u in _P[:2]}
+
+    server.sent_keys.clear()
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert (
+            _run_resumekey_cli(
+                tmp_path, monkeypatch, server.get, "--resume-key", key1, cache=killed
+            )
+            == 0
+        )
+    assert f"Resuming from resumeKey: {key1}" in caplog.messages
+    urlkey, _, _ = server.rows[2]
+    assert _read_cdx_resume_key(server.sent_keys[0]) == (urlkey, "20240102235959")
+    assert server.bad_keys == []
+    keys, meta = _cache_state(killed)
+    assert keys == server.keys()
+    assert meta["completed"] == "1"
+
+
+@pytest.mark.parametrize("second_interrupt", ["flush", "key_write"])
+def test_resumekey_second_interrupt_keeps_boundary_key(
+    tmp_path, monkeypatch, caplog, second_interrupt
+):
+    if second_interrupt == "flush":
+        # Ctrl+C while p4 is processed, then again while the rows are saved.
+        responses = {None: _P12_THEN_KEY1, "KEY1": _P34_LAST}
+        normalize = waygap._try_normalize_key
+        insert = waygap.insert_urls
+
+        def normalize_row(url, options, context):
+            if url == _P[3]:
+                raise KeyboardInterrupt
+            return normalize(url, options, context)
+
+        def store(conn, keys):
+            if normalize_key(_P[2]) in keys:
+                raise KeyboardInterrupt
+            return insert(conn, keys)
+
+        monkeypatch.setattr(waygap, "_try_normalize_key", normalize_row)
+        monkeypatch.setattr(waygap, "insert_urls", store)
+    else:
+        responses = {
+            None: _P12_THEN_KEY1,
+            "KEY1": [["original"], [_P[2]], [_P[3]], [], ["KEY2"]],
+            "KEY2": [["original"], [_P[4]]],
+        }
+        write = waygap.write_meta
+
+        def write_checkpoint(conn, values):
+            if values == {"resume_key": "KEY2"}:
+                raise KeyboardInterrupt
+            return write(conn, values)
+
+        monkeypatch.setattr(waygap, "write_meta", write_checkpoint)
+
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert (
+            _run_resumekey_cli(tmp_path, monkeypatch, _resumekey_route(responses))
+            == 130
+        )
+    assert "  --resume-key KEY1" in caplog.messages
+    assert "start from the beginning" not in caplog.text
+    _, meta = _cache_state(tmp_path / "cache.db")
+    assert meta.get("resume_key") == "KEY1"
+
+
+_NON_REQUEST_ERRORS = {
+    "repeated_key": {None: _P12_THEN_KEY1, "KEY1": _P34_THEN_KEY1},
+    "dict": {None: _P12_THEN_KEY1, "KEY1": {"error": "unexpected"}},
+    # A lambda, as _truncated_json_response is defined further down.
+    "truncated_json": {
+        None: _P12_THEN_KEY1,
+        "KEY1": lambda: _truncated_json_response(),
+    },
+    "first_dict": {None: {"error": "unexpected"}},
+    # Resumed with --resume-key KEY1, and the server returns KEY1 again.
+    "manual_repeated_key": {"KEY1": _P34_THEN_KEY1},
+}
+
+
+@pytest.mark.parametrize(
+    "case, no_cache",
+    [
+        ("repeated_key", False),
+        ("repeated_key", True),
+        ("dict", False),
+        ("dict", True),
+        ("truncated_json", False),
+        ("truncated_json", True),
+        ("first_dict", False),
+        ("manual_repeated_key", False),
+    ],
+)
+def test_resumekey_non_request_error_hints_kept_key(
+    tmp_path, monkeypatch, caplog, case, no_cache
+):
+    cache = tmp_path / "cache.db"
+    options = ["--no-cache"] if no_cache else []
+    if case == "manual_repeated_key":
+        _make_resumekey_cache(cache, "KEY1", _P[:2])
+        options = ["--resume-key", "KEY1"]
+    monkeypatch.setattr("waygap.time.sleep", MagicMock())
+
+    route = _resumekey_route(_NON_REQUEST_ERRORS[case])
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, route, *options) == 1
+
+    assert "retry later with --refresh" not in caplog.text
+    assert "Unexpected error" not in caplog.text
+    if no_cache or case == "first_dict":
+        assert "--resume-key" not in caplog.text
+        assert "Re-run the same command to start from the beginning." in caplog.text
+    else:
+        assert "  --resume-key KEY1" in caplog.messages
+        _, meta = _cache_state(cache)
+        assert meta.get("resume_key") == "KEY1"
+
+
+@pytest.mark.parametrize("no_cache", [False, True])
+@pytest.mark.parametrize("failure", ["rows", "completed"])
+def test_resumekey_cache_write_failure_hints_kept_key(
+    tmp_path, monkeypatch, caplog, failure, no_cache
+):
+    cache = tmp_path / "cache.db"
+    if failure == "rows":
+        insert = waygap.insert_urls
+
+        def store(conn, keys):
+            if normalize_key(_P[2]) in keys:
+                raise sqlite3.OperationalError("disk full")
+            return insert(conn, keys)
+
+        monkeypatch.setattr(waygap, "insert_urls", store)
+    else:
+        complete = waygap.set_completed
+
+        def set_completed(conn, done=True):
+            if done:
+                raise sqlite3.OperationalError("disk full")
+            complete(conn, done)
+
+        monkeypatch.setattr(waygap, "set_completed", set_completed)
+
+    route = _resumekey_route({None: _P12_THEN_KEY1, "KEY1": _P34_LAST})
+    options = ["--no-cache"] if no_cache else []
+    with caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, route, *options) == 1
+
+    messages = caplog.messages
+    suffix = ": disk full. If the cache is corrupt, use --refresh to rebuild it."
+    errors = [
+        i
+        for i, m in enumerate(messages)
+        if m.startswith("Cache database error for ") and m.endswith(suffix)
+    ]
+    assert len(errors) == 1
+    if no_cache:
+        assert "--resume-key" not in caplog.text
+    else:
+        assert messages[errors[0]] == f"Cache database error for {cache}{suffix}"
+        assert messages.index("  --resume-key KEY1") > errors[0]
+        keys, meta = _cache_state(cache)
+        assert meta.get("resume_key") == "KEY1"
+        stored = _P[:2] if failure == "rows" else _P[:4]
+        assert keys == {normalize_key(u) for u in stored}
+
+
+def test_pagination_cache_error_ignores_old_resume_key(tmp_path, monkeypatch, caplog):
+    cache = tmp_path / "cache.db"
+    _make_resumekey_cache(cache, "KEY1", _P[:2])
+
+    def get(url, params=None, headers=None, timeout=None):
+        params = params or {}
+        if "showNumPages" in params:
+            return _json_response(1)
+        return _json_response([["original"], [_P[2]]])
+
+    monkeypatch.setattr(
+        waygap,
+        "insert_urls",
+        MagicMock(side_effect=sqlite3.OperationalError("disk full")),
+    )
+    with _join_new_threads(), caplog.at_level(logging.INFO, logger="waygap"):
+        assert _run_resumekey_cli(tmp_path, monkeypatch, get, "--workers", "1") == 1
+
+    assert (
+        f"Cache database error for {cache}: disk full. "
+        "If the cache is corrupt, use --refresh to rebuild it."
+    ) in caplog.messages
+    assert "--resume-key" not in caplog.text
+    _, meta = _cache_state(cache)
+    assert meta.get("resume_key") == "KEY1"
+    assert meta["mode"] == "pagination"
 
 
 def _empty_200_response():

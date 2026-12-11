@@ -55,7 +55,7 @@ flowchart TD
 
 | Table | Definition | Purpose |
 |---|---|---|
-| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Rebuilt automatically when parameters differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request to retry after a failure or interruption, which `--resume-key` must match. |
+| `meta` | `(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID` | Run parameters, `key_profile`, `completed` flag, `built_at` (UTC completion time), `mode`, `resume_key`, etc. Rebuilt automatically when parameters differ. `completed` is set to 1 only after the whole fetch finishes, so an interrupted fetch is never reused as complete. `built_at` is written atomically with completion, cleared when marked incomplete, and is not part of cache identity. `resume_key` is the request a stopped resumeKey fetch resumes from, which `--resume-key` must match. |
 | `archived` | `(key TEXT PRIMARY KEY) WITHOUT ROWID` | Set of surt keys only (`original` is not stored) |
 | `pages_done` | `(page INTEGER PRIMARY KEY)` | Fetched page numbers, used to resume an interrupted fetch |
 
@@ -98,7 +98,7 @@ flowchart TD
 |---|---|
 | `_cache_error` | Builds a `CacheError` with the failed SQLite database's path and recovery guidance |
 | `ensure_archived_db` | Determines reuse/resume/rebuild and builds the DB |
-| `_store_resumekey_rows` | Inserts the keys of `fetch_resumekey_rows` rows in batches |
+| `_store_resumekey_rows` | Stores the keys of `fetch_resumekey_rows` rows and the key to resume the fetch from |
 | `count_input_lines` | Counts total lines quickly for the `scan_input_against_db` progress bar |
 | `scan_input_against_db` | Streams, keys, batch-queries, and incrementally writes the input |
 | `main` | CLI entry point (argument parsing, `build_key_opts`, DB setup, matching, exit code) |
@@ -127,12 +127,13 @@ generator, which stops the work the same way.
 
 ### Stopping a sequential fetch
 
-The generator and consumer share the current request key. On interruption,
-rows already processed by the consumer are stored before that key is saved.
-Resuming retries the interrupted response, so any rows not yet processed are
-fetched again; cached keys deduplicate the rows already stored. A checkpoint
-is never advanced to a response's next key while that response is still being
-processed.
+After the last row of each response and before the next request,
+`fetch_resumekey_rows` has `_store_resumekey_rows` store the pending rows and
+save the response's next key as `resume_key`. The saved key never runs ahead
+of the stored rows, so any stop, even a forced exit, leaves a key to resume
+from. A stopped run writes no key; `main` gets the saved key on the
+exception, so the resume hint always matches the cache. Resuming retries the
+response after the saved key; cached keys deduplicate the rows fetched again.
 
 ### Sending a resumeKey
 
