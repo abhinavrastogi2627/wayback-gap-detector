@@ -43,8 +43,6 @@ pipx install wayback-gap-detector
 waygap TARGET_URL [OPTIONS]
 ```
 
-`--refresh` などの長いオプション名は省略せずに指定してください。
-
 `TARGET_URL` はCDX APIに渡すワイルドカードURLです（例: `https://example.com/blog/*`）。
 
 1回の実行で調べるのは `TARGET_URL` の範囲だけです。範囲外のURL（別ドメインのURLなど）が入力リストにあると、アーカイブ済みでも未アーカイブとして出力されます。
