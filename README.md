@@ -41,6 +41,8 @@ You can also install it with `python -m pip install wayback-gap-detector` in a v
 waygap TARGET_URL [OPTIONS]
 ```
 
+Write long option names in full.
+
 `TARGET_URL` is a wildcard URL passed to the CDX API (e.g. `https://example.com/blog/*`).
 
 A run checks only the URLs within `TARGET_URL`. Any URL outside it in the input list (such as a URL on another domain) is written to the unarchived output, even if it is archived.
